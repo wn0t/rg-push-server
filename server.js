@@ -15,32 +15,73 @@
 const http = require("http");
 const admin = require("firebase-admin");
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 10000;
+const HOST = "0.0.0.0";
 const SITE_BASE_URL = (process.env.SITE_URL || "https://riograndelimpo.app").replace(/\/+$/, "");
 const IBGE_RIO_GRANDE = 4315602;
 
-// ── Inicialização do Firebase Admin SDK ──────────────────────────────────
+console.log(`[RG Push Server] Iniciando (Node ${process.version}, PORT=${PORT})...`);
+
+let db = null;
+let messaging = null;
+let firebaseReady = false;
+let firebaseError = null;
+
+// ── Inicialização resiliente do Firebase Admin SDK ───────────────────────
 function initFirebaseAdmin() {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
-  if (!raw) {
-    console.error("[ERRO] Variável de ambiente FIREBASE_SERVICE_ACCOUNT não configurada!");
-    process.exit(1);
+  if (!raw || !raw.trim()) {
+    firebaseError = "Variável FIREBASE_SERVICE_ACCOUNT não configurada no Render (Environment).";
+    console.error("[ERRO]", firebaseError);
+    return false;
   }
-  let cred;
-  try {
-    cred = JSON.parse(raw);
-  } catch (e) {
-    // Suporta também base64 caso o usuário prefira colar codificado
-    cred = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
-  }
-  admin.initializeApp({
-    credential: admin.credential.cert(cred)
-  });
-}
 
-initFirebaseAdmin();
-const db = admin.firestore();
-const messaging = admin.messaging();
+  let cred = null;
+  const trimmed = raw.trim();
+  const attempts = [
+    () => JSON.parse(trimmed),
+    () => JSON.parse(Buffer.from(trimmed, "base64").toString("utf8")),
+    // Corrige caso o paste tenha inserido quebras de linha reais dentro de strings JSON
+    () => JSON.parse(trimmed.replace(/\r?\n/g, "\\n"))
+  ];
+
+  let lastErr = null;
+  for (const parseFn of attempts) {
+    try {
+      cred = parseFn();
+      if (cred && typeof cred === "object") break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+
+  if (!cred || !cred.private_key || !cred.client_email) {
+    firebaseError = `FIREBASE_SERVICE_ACCOUNT inválido: ${lastErr ? lastErr.message : "faltam campos private_key/client_email"}`;
+    console.error("[ERRO]", firebaseError);
+    return false;
+  }
+
+  // Garante que quebras de linha escapadas na private_key sejam reais
+  if (typeof cred.private_key === "string") {
+    cred.private_key = cred.private_key.replace(/\\n/g, "\n");
+  }
+
+  try {
+    admin.initializeApp({
+      credential: admin.credential.cert(cred)
+    });
+    db = admin.firestore();
+    messaging = admin.messaging();
+    firebaseReady = true;
+    firebaseError = null;
+    console.log(`[RG Push Server] Firebase Admin conectado ao projeto: ${cred.project_id || "ok"}`);
+    return true;
+  } catch (e) {
+    firebaseError = `Falha ao inicializar Firebase Admin: ${e.message}`;
+    console.error("[ERRO]", firebaseError);
+    return false;
+  }
+}
 
 const WEEKDAY_MAP = {
   "domingo": 0,
@@ -54,6 +95,8 @@ const WEEKDAY_MAP = {
 
 // ── Envio em lote via FCM (com limpeza automática de tokens inválidos) ───
 async function sendPushToSubscriptions(docs, { title, body, action = "home", tag = "rgc-push", urgent = false }) {
+  if (!firebaseReady || !messaging) return { sent: 0, failed: 0 };
+
   const tokenOwnerMap = new Map();
   const tokens = [];
 
@@ -128,7 +171,6 @@ async function sendPushToSubscriptions(docs, { title, body, action = "home", tag
   return { sent, failed };
 }
 
-// Deduplicação persistente no Firestore (evita reenvios duplicados mesmo após reinício/sleep do Render)
 async function claimDedup(key, ttlMs) {
   const safeKey = String(key).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 120);
   const ref = db.collection("push_dedup").doc(safeKey);
@@ -147,7 +189,6 @@ async function claimDedup(key, ttlMs) {
 async function processAdminNotificationDoc(docSnap) {
   const n = docSnap.data();
   if (!n || !n.createdAt) return;
-  // Só envia notificações criadas nas últimas 6 horas (evita disparar histórico velho na 1ª vez)
   if ((Date.now() - n.createdAt) > 6 * 3600000) return;
 
   if (!(await claimDedup(`admin_notif_${docSnap.id}`, 30 * 86400000))) return;
@@ -235,13 +276,12 @@ function parseTurnoStartMinutes(turnoStr) {
   return 7 * 60 + 30;
 }
 
-// ── Rotina periódica / catch-up (chamada no boot, a cada 15 min e em GET /tick) ─
 let isRunningTick = false;
 async function runTick() {
-  if (isRunningTick) return { skipped: true };
+  if (!firebaseReady || !db) return { ok: false, error: firebaseError || "Firebase não inicializado" };
+  if (isRunningTick) return { ok: true, skipped: true };
   isRunningTick = true;
   try {
-    // 1) Catch-up de notificações do admin e alertas (caso o Render estivesse dormindo na hora do clique)
     const recentCutoff = Date.now() - 6 * 3600000;
     const notifSnap = await db.collection("notificacoes_admin").where("createdAt", ">=", recentCutoff).get();
     for (const d of notifSnap.docs) await processAdminNotificationDoc(d);
@@ -249,7 +289,6 @@ async function runTick() {
     const alertaSnap = await db.collection("alertas").where("createdAt", ">=", recentCutoff).get();
     for (const d of alertaSnap.docs) await processAdminAlertDoc(d);
 
-    // 2) Catch-up de protocolos resolvidos recentemente (últimas 6h)
     const reportsSnap = await db.collection("reports").where("disposalConfirmedAt", ">=", recentCutoff).get();
     for (const d of reportsSnap.docs) await processReportStatusChange(d.id, d.data());
 
@@ -260,7 +299,7 @@ async function runTick() {
     const nowSP = getSaoPauloNow();
     const nowMin = nowSP.hour * 60 + nowSP.minute;
 
-    // 3) Modo Enchente ativo
+    // Modo Enchente ativo
     try {
       const zSnap = await db.collection("config").doc("zonas_risco").get();
       const items = (zSnap.exists && Array.isArray(zSnap.data().items)) ? zSnap.data().items : [];
@@ -278,7 +317,7 @@ async function runTick() {
       }
     } catch (e) { console.warn("[TICK] zonas_risco:", e.message); }
 
-    // 4) Coleta Seletiva por bairro
+    // Coleta Seletiva por bairro
     try {
       const coletaSnap = await db.collection("config").doc("coleta_seletiva").get();
       const items = (coletaSnap.exists && Array.isArray(coletaSnap.data().items)) ? coletaSnap.data().items : [];
@@ -289,7 +328,6 @@ async function runTick() {
         if (dow === undefined || !Array.isArray(item.bairros)) continue;
         const startMin = parseTurnoStartMinutes(item.turno);
 
-        // Noite anterior (19h00–20h59)
         if (dow === tomorrowDow && nowSP.hour >= 19 && nowSP.hour <= 20) {
           for (const bairro of item.bairros) {
             const matched = allSubs.filter((d) => {
@@ -311,7 +349,6 @@ async function runTick() {
           }
         }
 
-        // 2h antes do turno no dia da coleta
         const diffMin = startMin - nowMin;
         if (dow === nowSP.dayOfWeek && diffMin >= 60 && diffMin <= 135) {
           for (const bairro of item.bairros) {
@@ -338,7 +375,7 @@ async function runTick() {
 
     const climaSubs = allSubs.filter((d) => d.data().climaEnabled !== false);
     if (climaSubs.length > 0) {
-      // 5) Nível da Lagoa (FURG CCMAR)
+      // Nível da Lagoa (FURG CCMAR)
       try {
         const res = await fetch("https://api-medidas-porto-7bni.onrender.com/dados/sensor_1");
         if (res.ok) {
@@ -368,7 +405,7 @@ async function runTick() {
         }
       } catch (e) { console.warn("[TICK] lagoa:", e.message); }
 
-      // 6) Avisos oficiais do INMET (IBGE 4315602)
+      // Avisos oficiais do INMET (IBGE 4315602)
       try {
         const res = await fetch("https://radarmeteorologico.com.br/api/v1/alertas?uf=RS");
         if (res.ok) {
@@ -400,8 +437,9 @@ async function runTick() {
   }
 }
 
-// ── Listeners em tempo real enquanto o servidor estiver acordado ─────────
 function startRealtimeWatchers() {
+  if (!firebaseReady || !db) return;
+
   db.collection("notificacoes_admin").onSnapshot((snap) => {
     snap.docChanges().forEach((change) => {
       if (change.type === "added") {
@@ -435,7 +473,7 @@ function startRealtimeWatchers() {
   }, (err) => console.error("[watcher reports]", err));
 }
 
-// ── Servidor HTTP (Render + Wake-up + Cron) ──────────────────────────────
+// ── Servidor HTTP (abre porta imediatamente em 0.0.0.0 para o Render) ────
 const server = http.createServer(async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -449,7 +487,19 @@ const server = http.createServer(async (req, res) => {
 
   const pathname = (req.url || "/").split("?")[0];
 
-  if (pathname === "/health" || pathname === "/") {
+  // Resposta instantânea para health check do Render
+  if (pathname === "/") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, service: "rg-push-server", firebaseReady, error: firebaseError }));
+    return;
+  }
+
+  if (pathname === "/health") {
+    if (!firebaseReady || !db) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, service: "rg-push-server", firebaseReady: false, error: firebaseError, devices: 0 }));
+      return;
+    }
     try {
       const subsSnap = await db.collection("alert_subscriptions").get();
       let devices = 0;
@@ -459,10 +509,10 @@ const server = http.createServer(async (req, res) => {
         devices += toks.length;
       });
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, service: "rg-push-server", devices, uptimeSec: Math.round(process.uptime()) }));
+      res.end(JSON.stringify({ ok: true, service: "rg-push-server", firebaseReady: true, devices, uptimeSec: Math.round(process.uptime()) }));
     } catch (e) {
       res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: false, error: e.message }));
+      res.end(JSON.stringify({ ok: false, firebaseReady: true, error: e.message }));
     }
     return;
   }
@@ -470,7 +520,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/tick") {
     try {
       const result = await runTick();
-      res.writeHead(200, { "Content-Type": "application/json" });
+      res.writeHead(result.ok === false ? 500 : 200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(result));
     } catch (e) {
       res.writeHead(500, { "Content-Type": "application/json" });
@@ -483,9 +533,12 @@ const server = http.createServer(async (req, res) => {
   res.end(JSON.stringify({ ok: false, error: "Not found" }));
 });
 
-server.listen(PORT, () => {
-  console.log(`[RG Push Server] Online na porta ${PORT}`);
-  startRealtimeWatchers();
-  runTick().catch((e) => console.error("[boot tick]", e));
-  setInterval(() => runTick().catch((e) => console.error("[interval tick]", e)), 15 * 60 * 1000);
+// Abre a porta imediatamente (evita timeout no Render) e só depois conecta no Firebase
+server.listen(PORT, HOST, () => {
+  console.log(`[RG Push Server] Online em http://${HOST}:${PORT}`);
+  if (initFirebaseAdmin()) {
+    startRealtimeWatchers();
+    runTick().catch((e) => console.error("[boot tick]", e));
+    setInterval(() => runTick().catch((e) => console.error("[interval tick]", e)), 15 * 60 * 1000);
+  }
 });
