@@ -1,0 +1,15 @@
+{
+  "name": "rio-grande-conectado-push-server",
+  "version": "1.0.0",
+  "description": "Servidor gratuito (Render) de Web Push via Firebase Cloud Messaging — funciona no plano Spark sem cartão",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "firebase-admin": "^12.6.0"
+  }
+}
